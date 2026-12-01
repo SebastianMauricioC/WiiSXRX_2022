@@ -2,6 +2,27 @@
 
 # WiiStation
 
+> **This is a fork of [xjsxjs197/WiiSXRX_2022](https://github.com/xjsxjs197/WiiSXRX_2022) (WiiStation).**
+>
+> ## What's different in this fork
+>
+> - **USB controllers work out of the box, like in Nintendont.** 43 controllers
+>   and adapters are built in (DualShock 3/4, DualSense, Wii U GameCube adapter,
+>   Mayflash, Logitech, Switch pads, arcade sticks...): no ini files needed.
+> - **Nintendont's ini files are read as is**: `controllers/VID_PID.ini` and
+>   `controller.ini`, on SD or USB, in Nintendont's format or WiiStation's.
+> - **Multi-port adapters give one pad per port** (Wii U GameCube adapter: 4 pads,
+>   with rumble per port; PSX/PS2 splitters).
+> - **Fixed in the original code:** the controller ini handoff (the file overwrote
+>   its own size and, past 416 bytes, the controller config), the USB thread waiting
+>   forever for an ini during a game, a misnamed config (`0445_D007.ini`), and the
+>   DualShock 4 profiles' face buttons.
+> - **Build:** works with the current `bin2s`, and stops with a clear error on a
+>   devkitPPC whose newlib does not match the bundled libogc2 (that combination
+>   crashed when loading a game). GitHub Actions builds the `.dol`.
+>
+> Details: [Docs/HID_Controllers.md](Docs/HID_Controllers.md), [Docs/Building.md](Docs/Building.md).
+
 WiiStation (formerly WiiSXRX_2022), is a Sony PlayStation 1 (PS1/PSX/PSone) emulator, forked from the original WiiSX-RX (https://github.com/niuus/WiiSXRX) emulator by NiuuS, originally a port of PCSX-Reloaded, but with many changes from PCSX-ReARMed, for the Nintendo Wii/Wii U.
 
 ## The following changes have been made to the code based on WiiSXRX.
