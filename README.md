@@ -8,7 +8,11 @@ WiiStation (formerly WiiSXRX_2022), is a Sony PlayStation 1 (PS1/PSX/PSone) emul
 
 * HID controllers support!
 
-  Supported controllers referred to [Nintendont](https://github.com/FIX94/Nintendont).
+  USB controllers work out of the box, like in [Nintendont](https://github.com/FIX94/Nintendont):
+  43 controllers and adapters (DualShock 3/4, DualSense, Wii U GameCube adapter with 4 pads,
+  Mayflash, Logitech, Switch pads, arcade sticks...) are built in, no files needed.
+  Nintendont's `controllers` folder and `controller.ini` are also read as is.
+  See [Docs/HID_Controllers.md](Docs/HID_Controllers.md).
 
   If you want to add controllers beyond what Nintendont supports, you need to add a new INI configuration file. The process should be as follows:
   
