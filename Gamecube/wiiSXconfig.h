@@ -333,6 +333,8 @@ enum gpuPlugin
 };
 
 extern const unsigned char En_dat[];
-extern const unsigned int  En_dat_size;
+extern const unsigned char En_dat_end[];
+// newer bin2s no longer exports En_dat_size
+#define En_dat_size ((unsigned int)(En_dat_end - En_dat))
 
 #endif //WIISXCONFIG_H
