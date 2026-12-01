@@ -162,7 +162,9 @@ void InputStatusBar::drawComponent(Graphics& gfx)
 			break;
 #ifdef HW_RVL
         case PADTYPE_HID:
-			if (hidControllerConnected)
+			// Each port of a multi-port adapter is its own controller.
+			controller_HidGC.refreshAvailable();
+			if (controller_HidGC.available[(int)padAssign[i]])
 			{
 				assign_controller(i, &controller_HidGC, (int)padAssign[i]);
 				gfx.setColor(activeColor);

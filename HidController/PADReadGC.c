@@ -18,6 +18,8 @@
  ***************************************************************************/
 
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 #include "global.h"
@@ -34,13 +36,13 @@ static vu32* const MotorCommand = (vu32*)HID_MEM2_WIIU_MOTOR_CMD;
 static vu32* HID_STATUS = (vu32*)HID_MEM2_STATUS;
 static vu32* HID_CHANGE = (vu32*)HID_MEM2_CHANGE;
 static vu32* HID_CFG_SIZE = (vu32*)HID_MEM2_CFG_SIZE;
-static vu32* HID_CFG_FILE = (vu32*)HID_MEM2_CFG_SIZE;
+static vu8*  HID_CFG_FILE = (vu8*)HID_MEM2_CFG_FILE;   // was HID_MEM2_CFG_SIZE: the file overwrote its own size field
 
 static vu32* HIDMotor = (vu32*)HID_MEM2_MOTOR_CMD;
 static vu32* PadUsed = (vu32*)HID_MEM2_PAD_USED;
 
 static vu32* PADIsBarrel = (vu32*)HID_MEM2_PAD_IS_BARREL;
-static vu32* PADBarrelEnabled = (vu32*)HID_MEM2_PAD_IS_BARREL;
+static vu32* PADBarrelEnabled = (vu32*)HID_MEM2_PAD_BARREL_ENABLED;
 static vu32* PADBarrelPress = (vu32*)HID_MEM2_PAD_BARREL_PRESS;
 
 //static volatile struct BTPadCont *BTPad = (volatile struct BTPadCont*)0x932F0000;
@@ -75,6 +77,8 @@ const s8 DEADZONE = 0x1A;
 
 #define ALIGN32(x)     (((u32)x) & (~31))
 
+static int HIDConfigMatches(const char *Data, unsigned int DeviceVID, unsigned int DevicePID);
+
 void HIDUpdateControllerIni()
 {
     if (*(vu32*)HID_CHANGE == 0 || !IsHidRuning())
@@ -86,57 +90,113 @@ void HIDUpdateControllerIni()
     unsigned int DevicePID = *(vu32*)HID_CFG_SIZE;
     //gprintf("Trying to get VID%04x PID%04x\n", DeviceVID, DevicePID);
 
-    /* I hope this covers all possible ini files */
-    char file_sd[64];
-    char file_usb[64];
-    snprintf(file_sd, sizeof(file_sd), "sd:/wiisxrx/controllers/%04X_%04X.ini", DeviceVID, DevicePID);
-    snprintf(file_usb, sizeof(file_usb), "usb:/wiisxrx/controllers/%04X_%04X.ini", DeviceVID, DevicePID);
-
-    const char *const filenames[2] =
+    /*
+     * Same search as Nintendont, plus WiiStation's own folder first:
+     *   {sd,usb}:/wiisxrx/controllers/VID_PID.ini   (WiiStation)
+     *   {sd,usb}:/controllers/VID_PID.ini           (Nintendont's folder)
+     *   {sd,usb}:/controller.ini[.ini]              (Nintendont's single file)
+     * A file is only used if its VID/PID match the device, so a stray
+     * controller.ini for another pad no longer hides the built-in config.
+     * If nothing matches, the HID thread uses the built-in table.
+     */
+    static const char *const patterns[] =
     {
-        file_sd, file_usb
+        "%s:/wiisxrx/controllers/%04X_%04X.ini",
+        "%s:/controllers/%04X_%04X.ini",
+        "%s:/controller.ini",
+        "%s:/controller.ini.ini",
     };
+    static const char *const devices[] = { "sd", "usb" };
+    int devOk[2] = { -1, -1 };
+    size_t fsize = 0;
+    int p, d;
 
-    int i;
-    FILE* f = NULL;
-    int (*configFile_init)(fileBrowser_file*) = fileBrowser_libfat_init;
-    for (i = 0; i < 2; i++)
+    for (p = 0; p < (int)(sizeof(patterns) / sizeof(patterns[0])) && fsize == 0; p++)
     {
-        fileBrowser_file* configFile_file = (i == 0 ? &saveDir_libfat_Default : &saveDir_libfat_USB);
-        configFile_init(configFile_file);
-        #ifdef DISP_DEBUG
-        if (access(filenames[i], F_OK) == 0) {
-            writeLogFile(filenames[i]);
-            writeLogFile(" exists \r\n");
-        }
-        else
+        for (d = 0; d < 2 && fsize == 0; d++)
         {
-            writeLogFile(filenames[i]);
-            writeLogFile(" not exists \r\n");
+            if (devOk[d] < 0)
+                devOk[d] = fileBrowser_libfat_init(d == 0 ? &saveDir_libfat_Default : &saveDir_libfat_USB);
+            if (!devOk[d])
+                continue;
+
+            char filename[64];
+            snprintf(filename, sizeof(filename), patterns[p], devices[d], DeviceVID, DevicePID);
+            FILE* f = fopen(filename, "rb");
+            #ifdef DISP_DEBUG
+            writeLogFile(filename);
+            writeLogFile(f ? " exists \r\n" : " not exists \r\n");
+            #endif // DISP_DEBUG
+            if (f == NULL)
+                continue;
+
+            fseek(f, 0, SEEK_END);
+            long size = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            if (size > 0 && size < HID_MEM2_CFG_FILE_MAX)
+            {
+                // terminate the copy so it can be searched as a string
+                size = fread((void*)HID_CFG_FILE, 1, size, f);
+                HID_CFG_FILE[size] = 0;
+                if (size > 0 && HIDConfigMatches((const char*)HID_CFG_FILE, DeviceVID, DevicePID))
+                    fsize = size;
+            }
+            fclose(f);
         }
-        #endif // DISP_DEBUG
-        f = fopen(filenames[i], "r");
-        if (f != NULL)
-            break;
     }
 
-    if (f != NULL)
-    {
-        fseek(f, 0, SEEK_END);
-        size_t fsize = ftell(f);
-        fseek(f, 0, SEEK_SET);
-        fread((void*)HID_CFG_FILE, 1, fsize, f);
-        DCFlushRange((void*)HID_CFG_FILE, fsize);
-        fclose(f);
-        *(vu32*)HID_CFG_SIZE = fsize;
-    }
-    else
-    {
-        // No controller configuration file.
-        *(vu32*)HID_CFG_SIZE = 0;
-    }
-
+    DCFlushRange((void*)HID_CFG_FILE, HID_MEM2_CFG_FILE_MAX);
+    // 0 = no controller configuration file: the built-in one is used.
+    *(vu32*)HID_CFG_SIZE = fsize;
     *(vu32*)HID_CHANGE = 0;
+}
+
+// Check the VID= and PID= lines of a controller ini file.
+static int HIDConfigMatches(const char *Data, unsigned int DeviceVID, unsigned int DevicePID)
+{
+    return HIDConfigGetHex(Data, INI_KYY_VID, 0) == DeviceVID && HIDConfigGetHex(Data, INI_KYY_PID, 0) == DevicePID;
+}
+
+u32 HIDGetPadCount(void)
+{
+    if (!hidControllerConnected)
+        return 0;
+    switch (HID_CTRL->MultiIn)
+    {
+        case 2:
+        case 3:
+            return NIN_CFG_MAXPAD;
+        case 4:
+            return (HID_CTRL->MultiInValue > NIN_CFG_MAXPAD) ? NIN_CFG_MAXPAD : HID_CTRL->MultiInValue;
+        default:
+            return 1;
+    }
+}
+
+u32 HIDGetPadsUsed(void)
+{
+    if (!hidControllerConnected)
+        return 0;
+    // Single controller devices always provide pad 1, even before the first read.
+    if (HIDGetPadCount() == 1)
+        return 1;
+    return *PadUsed;
+}
+
+void HIDSetRumble(int pad, u32 rumble)
+{
+    int i;
+    u32 any = 0;
+    if (pad < 0 || pad >= NIN_CFG_MAXPAD)
+        return;
+    // One request per pad. The Wii U GameCube adapter turns them into its
+    // per-port bit mask in HidFormatData(); other devices have one motor.
+    MotorCommand[pad] = rumble ? 1 : 0;
+    if ((HID_CTRL->VID == 0x057E) && (HID_CTRL->PID == 0x0337))
+        return;
+    for (i = 0; i < NIN_CFG_MAXPAD; i++)
+        any |= MotorCommand[i];
+    *HIDMotor = any ? 1 : 0;
 }
 
 u32 HidFormatData(void)
@@ -162,7 +222,7 @@ u32 HidFormatData(void)
     //sprintf(txtbuffer, "HID %08x %08x\r\n", *(u32*)HID_Packet, *((u32*)HID_Packet + 1));
     //DEBUG_print(txtbuffer, DBG_GPU1);
     #endif // DISP_DEBUG
-    for (chan = 0; (chan < HID_PAD_NONE); (HID_CTRL->MultiIn == 3) ? (++chan) : (chan = HID_PAD_NONE)) // Run once unless MultiIn == 3
+    for (chan = 0; (chan < HID_PAD_NONE); (HID_CTRL->MultiIn == 3 || HID_CTRL->MultiIn == 4) ? (++chan) : (chan = HID_PAD_NONE)) // Run once unless MultiIn == 3 or 4
     {
         if(HIDMemPrep == 0) // first run
         {
@@ -224,6 +284,20 @@ u32 HidFormatData(void)
                     PADBarrelEnabled[chan] = 0;
                     PADIsBarrel[chan] = 0;
                 }
+            }
+        }
+
+        if (HID_CTRL->MultiIn == 4)        // multiple controllers, connected to one usb port via a splitter, merged into a single HID_Packet
+        {
+            if (chan >= HID_CTRL->MultiInValue) break; // MultiInValue defines how many controllers we are expecting
+
+            HID_Packet = (vu8*)(HID_MEM2_PACKET_ADDR + (chan * 32));    //each controller has its own 32 byte block
+            u32 HID_CacheEndBlock = ALIGN32(((u32)HID_Packet) + 32); //calculate upper cache block used
+            if(HID_CacheEndBlock > HIDMemPrep) //new cache block, prepare memory
+            {
+                memInvalidate = HID_CacheEndBlock;
+                asm volatile("dcbi 0,%0; sync" : : "b"(memInvalidate) : "memory");
+                HIDMemPrep = memInvalidate;
             }
         }
 

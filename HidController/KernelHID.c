@@ -23,7 +23,10 @@
 #include "usb.h"
 #include "../Gamecube/DEBUG.h"
 
+#include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #ifndef DEBUG_HID
 #define dbgprintf(...)
@@ -108,8 +111,6 @@ static void HIDGCRumble( u32 Enable );
 static void HIDPS3Rumble( u32 rumblePower );
 static void HIDIRQRumble( u32 Enable );
 static void HIDCTRLRumble( u32 Enable );
-static u32 ConfigGetValue( char *Data, const char *EntryName, u32 Entry );
-static u32 ConfigGetDecValue( char *Data, const char *EntryName, u32 Entry );
 static void HIDPS3SetRumble( u8 duration_right, u8 power_right, u8 duration_left, u8 power_left);
 static s32 HIDInterruptMessage(u32 isKBreq, u8 *Data, u32 Length, u32 Endpoint, s32 msgData);
 static s32 HIDControlMessage(u32 isKBreq, u8 *Data, u32 Length, u32 RequestType, u32 Request, u32 Value, s32 msgData);
@@ -284,6 +285,144 @@ void HIDInit( u32 ios )
     #endif // DISP_DEBUG
 }
 
+/*
+ * Controller configuration (see HIDConfig.h)
+ * ------------------------------------------
+ * Same order as Nintendont: an ini file on SD/USB first, then the built-in
+ * table, so known controllers work with no files at all.
+ */
+
+// How long to wait for the main thread to read the ini file before using
+// the built-in configuration instead.
+#define HID_CFG_REQUEST_TIMEOUT_US   (5 * 1000 * 1000)
+
+u32 hidControllerVID = 0;
+u32 hidControllerPID = 0;
+u32 hidControllerCfgSource = HID_CFG_SOURCE_NONE;
+
+static void HIDSetRumbleData(const hidRumbleConfig *r)
+{
+    u32 DataAligned = (r->DataLen + 31) & (~31);
+
+    // Sizes differ between devices: always reallocate.
+    if (RawRumbleDataOn != NULL) iosFree(hId, RawRumbleDataOn);
+    if (RawRumbleDataOff != NULL) iosFree(hId, RawRumbleDataOff);
+    RawRumbleDataOn = (u8*)iosAlloc(hId, DataAligned);
+    RawRumbleDataOff = (u8*)iosAlloc(hId, DataAligned);
+    if (RawRumbleDataOn == NULL || RawRumbleDataOff == NULL)
+    {
+        if (RawRumbleDataOn != NULL) iosFree(hId, RawRumbleDataOn);
+        if (RawRumbleDataOff != NULL) iosFree(hId, RawRumbleDataOff);
+        RawRumbleDataOn = RawRumbleDataOff = NULL;
+        return;
+    }
+    memset(RawRumbleDataOn, 0, DataAligned);
+    memset(RawRumbleDataOff, 0, DataAligned);
+    memcpy(RawRumbleDataOn, r->On, r->DataLen);
+    memcpy(RawRumbleDataOff, r->Off, r->DataLen);
+    DCFlushRange(RawRumbleDataOn, DataAligned);
+    DCFlushRange(RawRumbleDataOff, DataAligned);
+
+    RawRumbleDataLen = r->DataLen;
+    RumbleType = r->Type;
+    RumbleTransfers = r->Transfers;
+    RumbleTransferLen = r->TransferLen;
+    RumbleEnabled = 1;
+}
+
+// Ask the main thread (HIDUpdateControllerIni) to read the ini file.
+// The HID thread must not touch the file system itself: the emulator reads
+// discs and memory cards from the same devices on the main thread.
+// Returns a malloc'ed, null terminated copy of the file, or NULL.
+static char *HIDRequestConfigFile(u32 DeviceVID, u32 DevicePID, int CanTimeout)
+{
+    char *Data = NULL;
+    u64 start = gettime();
+
+    dbgprintf("Sending controller.ini request\r\n");
+    memset((void*)HID_STATUS, 0, 0x20);
+    *((vu32*)(HID_CFG_SIZE)) = DevicePID;
+    *((vu32*)(HID_CHANGE)) = DeviceVID;     // request flag: written last
+    HID_CTRL->VID = DeviceVID;
+
+    loadingControllerIni = 1;
+    while (hidRun)
+    {
+        if (*((vu32*)(HID_CHANGE)) == 0)
+            break;
+        if (CanTimeout && diff_usec(start, gettime()) > HID_CFG_REQUEST_TIMEOUT_US)
+        {
+            // Nobody answered (e.g. a game is loading): use the built-in config.
+            *((vu32*)(HID_CHANGE)) = 0;
+            *((vu32*)(HID_CFG_SIZE)) = 0;
+            break;
+        }
+        usleep(1000);
+    }
+    loadingControllerIni = 0;
+
+    u32 cfgsize = *((vu32*)(HID_CFG_SIZE));
+    if (!hidRun || cfgsize == 0 || cfgsize >= HID_MEM2_CFG_FILE_MAX)
+    {
+        dbgprintf("HID:No controller config file found\r\n");
+        return NULL;
+    }
+
+    Data = (char*)malloc(cfgsize + 1);
+    if (Data != NULL)
+    {
+        memcpy(Data, (void*)HID_CFG_FILE, cfgsize);
+        Data[cfgsize] = 0x00;    //null terminate the file
+    }
+    return Data;
+}
+
+static int HIDLoadControllerConfig(u32 DeviceVID, u32 DevicePID, u32 LoaderRequest)
+{
+    controller cfg;
+    hidRumbleConfig rumble;
+    int hasBuiltin = HIDConfigGetBuiltin(DeviceVID, DevicePID, NULL, NULL);
+    int loaded = 0;
+
+    RumbleEnabled = (DeviceVID == 0x054c && DevicePID == 0x0268);   // DS3 rumble is built in
+    hidControllerCfgSource = HID_CFG_SOURCE_NONE;
+
+    if (LoaderRequest)
+    {
+        // Without a built-in fallback, wait as long as it takes.
+        char *Data = HIDRequestConfigFile(DeviceVID, DevicePID, hasBuiltin);
+        if (Data != NULL)
+        {
+            loaded = HIDConfigParse(Data, DeviceVID, DevicePID, &cfg, &rumble);
+            free(Data);
+            if (loaded)
+            {
+                hidControllerCfgSource = HID_CFG_SOURCE_FILE;
+                dbgprintf("HID:Config file for VID:%04X PID:%04X loaded\r\n", DeviceVID, DevicePID);
+            }
+        }
+    }
+
+    if (!loaded && hasBuiltin)
+    {
+        loaded = HIDConfigGetBuiltin(DeviceVID, DevicePID, &cfg, &rumble);
+        hidControllerCfgSource = HID_CFG_SOURCE_BUILTIN;
+        dbgprintf("HID:Using internal settings for VID:%04X PID:%04X\r\n", DeviceVID, DevicePID);
+    }
+
+    if (!loaded)
+    {
+        HID_CTRL->VID = 0;
+        return 0;
+    }
+
+    memcpy(HID_CTRL, &cfg, sizeof(cfg));
+    DCFlushRange(HID_CTRL, sizeof(cfg));
+    if (rumble.Enabled)
+        HIDSetRumbleData(&rumble);
+    return 1;
+}
+
 static s32 HIDOpen( u32 LoaderRequest )
 {
     s32 ret = -1;
@@ -292,6 +431,8 @@ static s32 HIDOpen( u32 LoaderRequest )
     memset((void*)HID_STATUS, 0, 0x20);
     u32 HIDControllerConnected = 0, HIDKeyboardConnected = 0;
     hidControllerConnected = 0;
+    hidControllerVID = 0;
+    hidControllerPID = 0;
 
     s32 *io_buffer = (s32*)iosAlloc(hId, 32);
     u8 *HIDHeap = (u8*)iosAlloc(hId, 0x60);
@@ -312,6 +453,8 @@ static s32 HIDOpen( u32 LoaderRequest )
             {
                 HIDControllerConnected = 1;
                 hidControllerConnected = 1;
+                hidControllerVID = AttachedDevices[i].vid;
+                hidControllerPID = AttachedDevices[i].pid;
                 continue;
             }
 //            if(DeviceID == KeyboardID)
@@ -451,248 +594,31 @@ static s32 HIDOpen( u32 LoaderRequest )
                     HIDPS4Init();
                 }
 
-                //if (needLoadControllerIni)
+                // Load the controller configuration, the way Nintendont does:
+                // 1. an ini file on SD/USB (WiiStation or Nintendont format)
+                // 2. the built-in table (HID_controllers.h)
+                if (!HIDLoadControllerConfig(DeviceVID, DevicePID, LoaderRequest))
                 {
-                    //Load controller config
-                    char *Data = NULL;
-                    if (LoaderRequest)
-                    {
-                        dbgprintf("Sending controller.ini request\r\n");
-                        memset((void*)HID_STATUS, 0, 0x20);
-                        *((u32*)(HID_CHANGE)) = DeviceVID;
-                        *((u32*)(HID_CFG_SIZE)) = DevicePID;
-                        HID_CTRL->VID = DeviceVID;
-
-                        #ifdef DISP_DEBUG
-                        //sprintf(txtbuffer, "Waiting LoadHIDControllerIni\r\n");
-                        //writeLogFile(txtbuffer);
-                        #endif // DISP_DEBUG
-                        loadingControllerIni = 1;
-                        while (hidRun)
-                        {
-                            if(*((u32*)(HID_CHANGE)) == 0) break;
-                            usleep(100);
-                        }
-                        loadingControllerIni = 0;
-                        u32 cfgsize = *((u32*)(HID_CFG_SIZE));
-                        if (cfgsize == 0)
-                        {
-                            dbgprintf("HID:No controller config found!\r\n");
-                            HID_CTRL->VID = 0;
-                        }
-                        else
-                        {
-                            Data = (char*)iosAlloc(hId, cfgsize + 1);
-                            if (Data)
-                            {
-                                memcpy(Data, (void*)HID_CFG_FILE, cfgsize);
-                                Data[cfgsize] = 0x00;    //null terminate the file
-                            }
-                        }
-                    }
-
-                    if(Data != NULL) //initial check
-                    {
-                        HID_CTRL->VID = ConfigGetValue( Data, INI_KYY_VID, 0 );
-                        HID_CTRL->PID = ConfigGetValue( Data, INI_KYY_PID, 0 );
-
-                        if( DeviceVID != HID_CTRL->VID || DevicePID != HID_CTRL->PID )
-                        {
-                            dbgprintf("HID:Config does not match device VID/PID\r\n");
-                            dbgprintf("HID:Config VID:%04X PID:%04X\r\n", HID_CTRL->VID, HID_CTRL->PID );
-                            iosFree(hId, Data);
-                            Data = NULL;
-                        }
-                    }
-                    #ifdef DISP_DEBUG
-                    //sprintf(txtbuffer, "HIDController ID %05x\r\n", HID_CTRL->VID);
-                    //writeLogFile(txtbuffer);
-                    #endif // DISP_DEBUG
-                    if(Data == NULL)
-                    {
-                        #ifdef DISP_DEBUG
-                        //sprintf(txtbuffer, "HIDController Data NULL\r\n");
-                        //writeLogFile(txtbuffer);
-                        #endif // DISP_DEBUG
-                        continue;
-                    }
-                    else
-                    {
-                        HID_CTRL->DPAD        = ConfigGetValue( Data, INI_KYY_DPAD, 0 );
-                        HID_CTRL->DigitalLR    = ConfigGetValue( Data, INI_KYY_DIGITAl_LR, 0 );
-                        HID_CTRL->Polltype    = ConfigGetValue( Data, INI_KYY_POLL_TYPE, 0 );
-                        HID_CTRL->MultiIn    = ConfigGetValue( Data, INI_KYY_MULTI_IN, 0 );
-
-                        if( HID_CTRL->MultiIn )
-                        {
-                            HID_CTRL->MultiInValue= ConfigGetValue( Data, INI_KYY_MULTI_IN_VAL, 0 );
-
-                            dbgprintf("HID:MultIn:%u\r\n", HID_CTRL->MultiIn );
-                            dbgprintf("HID:MultiInValue:%u\r\n", HID_CTRL->MultiInValue );
-                        }
-
-                        if( HID_CTRL->DPAD > 1 )
-                        {
-                            dbgprintf("HID: %u is an invalid DPAD value\r\n", HID_CTRL->DPAD );
-                            #ifdef DISP_DEBUG
-                            sprintf(txtbuffer, "HIDController invalid DPAD %d\r\n", HID_CTRL->DPAD);
-                            writeLogFile(txtbuffer);
-                            #endif // DISP_DEBUG
-                            iosFree(hId, Data);
-                            continue;
-                        }
-
-                        HID_CTRL->A.Offset    = ConfigGetValue( Data, INI_KYY_A, 0 );
-                        HID_CTRL->A.Mask    = ConfigGetValue( Data, INI_KYY_A, 1 );
-
-                        HID_CTRL->B.Offset    = ConfigGetValue( Data, INI_KYY_B, 0 );
-                        HID_CTRL->B.Mask    = ConfigGetValue( Data, INI_KYY_B, 1 );
-
-                        HID_CTRL->X.Offset    = ConfigGetValue( Data, INI_KYY_X, 0 );
-                        HID_CTRL->X.Mask    = ConfigGetValue( Data, INI_KYY_X, 1 );
-
-                        HID_CTRL->Y.Offset    = ConfigGetValue( Data, INI_KYY_Y, 0 );
-                        HID_CTRL->Y.Mask    = ConfigGetValue( Data, INI_KYY_Y, 1 );
-
-                        HID_CTRL->ZL.Offset    = ConfigGetValue( Data, INI_KYY_ZL, 0 );
-                        HID_CTRL->ZL.Mask    = ConfigGetValue( Data, INI_KYY_ZL, 1 );
-
-                        HID_CTRL->L.Offset    = ConfigGetValue( Data, INI_KYY_L2, 0 );
-                        HID_CTRL->L.Mask    = ConfigGetValue( Data, INI_KYY_L2, 1 );
-
-                        HID_CTRL->R.Offset    = ConfigGetValue( Data, INI_KYY_R2, 0 );
-                        HID_CTRL->R.Mask    = ConfigGetValue( Data, INI_KYY_R2, 1 );
-
-                        HID_CTRL->L1.Offset    = ConfigGetValue( Data, INI_KYY_L1, 0 );
-                        HID_CTRL->L1.Mask    = ConfigGetValue( Data, INI_KYY_L1, 1 );
-
-                        HID_CTRL->R1.Offset    = ConfigGetValue( Data, INI_KYY_R1, 0 );
-                        HID_CTRL->R1.Mask    = ConfigGetValue( Data, INI_KYY_R1, 1 );
-
-                        HID_CTRL->S.Offset    = ConfigGetValue( Data, INI_KYY_START, 0 );
-                        HID_CTRL->S.Mask    = ConfigGetValue( Data, INI_KYY_START, 1 );
-
-                        HID_CTRL->Select.Offset    = ConfigGetValue( Data, INI_KYY_SELECT, 0 );
-                        HID_CTRL->Select.Mask    = ConfigGetValue( Data, INI_KYY_SELECT, 1 );
-
-                        HID_CTRL->Left.Offset    = ConfigGetValue( Data, INI_KYY_LEFT, 0 );
-                        HID_CTRL->Left.Mask        = ConfigGetValue( Data, INI_KYY_LEFT, 1 );
-
-                        HID_CTRL->Down.Offset    = ConfigGetValue( Data, INI_KYY_DOWN, 0 );
-                        HID_CTRL->Down.Mask        = ConfigGetValue( Data, INI_KYY_DOWN, 1 );
-
-                        HID_CTRL->Right.Offset    = ConfigGetValue( Data, INI_KYY_RIGHT, 0 );
-                        HID_CTRL->Right.Mask    = ConfigGetValue( Data, INI_KYY_RIGHT, 1 );
-
-                        HID_CTRL->Up.Offset        = ConfigGetValue( Data, INI_KYY_UP, 0 );
-                        HID_CTRL->Up.Mask        = ConfigGetValue( Data, INI_KYY_UP, 1 );
-
-                        if( HID_CTRL->DPAD )
-                        {
-                            HID_CTRL->RightUp.Offset    = ConfigGetValue( Data, INI_KYY_RIGHT_UP, 0 );
-                            HID_CTRL->RightUp.Mask        = ConfigGetValue( Data, INI_KYY_RIGHT_UP, 1 );
-
-                            HID_CTRL->DownRight.Offset    = ConfigGetValue( Data, INI_KYY_DOWN_RIGHT, 0 );
-                            HID_CTRL->DownRight.Mask    = ConfigGetValue( Data, INI_KYY_DOWN_RIGHT, 1 );
-
-                            HID_CTRL->DownLeft.Offset    = ConfigGetValue( Data, INI_KYY_DOWN_LEFT, 0 );
-                            HID_CTRL->DownLeft.Mask        = ConfigGetValue( Data, INI_KYY_DOWN_LEFT, 1 );
-
-                            HID_CTRL->UpLeft.Offset        = ConfigGetValue( Data, INI_KYY_UP_LEFT, 0 );
-                            HID_CTRL->UpLeft.Mask        = ConfigGetValue( Data, INI_KYY_UP_LEFT, 1 );
-                        }
-
-                        if( HID_CTRL->DPAD  &&    //DPAD == 1 and all offsets the same
-                            HID_CTRL->Left.Offset == HID_CTRL->Down.Offset &&
-                            HID_CTRL->Left.Offset == HID_CTRL->Right.Offset &&
-                            HID_CTRL->Left.Offset == HID_CTRL->Up.Offset &&
-                            HID_CTRL->Left.Offset == HID_CTRL->RightUp.Offset &&
-                            HID_CTRL->Left.Offset == HID_CTRL->DownRight.Offset &&
-                            HID_CTRL->Left.Offset == HID_CTRL->DownLeft.Offset &&
-                            HID_CTRL->Left.Offset == HID_CTRL->UpLeft.Offset )
-                        {
-                            HID_CTRL->DPADMask = HID_CTRL->Left.Mask | HID_CTRL->Down.Mask | HID_CTRL->Right.Mask | HID_CTRL->Up.Mask
-                                | HID_CTRL->RightUp.Mask | HID_CTRL->DownRight.Mask | HID_CTRL->DownLeft.Mask | HID_CTRL->UpLeft.Mask;    //mask is all the used bits ored togather
-                            if ((HID_CTRL->DPADMask & 0xF0) == 0)    //if hi nibble isnt used
-                                HID_CTRL->DPADMask = 0x0F;            //use all bits in low nibble
-                            if ((HID_CTRL->DPADMask & 0x0F) == 0)    //if low nibble isnt used
-                                HID_CTRL->DPADMask = 0xF0;            //use all bits in hi nibble
-                        }
-                        else
-                            HID_CTRL->DPADMask = 0xFFFF;    //check all the bits
-
-                        HID_CTRL->StickX.Offset        = ConfigGetValue( Data, INI_KYY_STICKX, 0 );
-                        HID_CTRL->StickX.DeadZone    = ConfigGetValue( Data, INI_KYY_STICKX, 1 );
-                        HID_CTRL->StickX.Radius        = ConfigGetDecValue( Data, INI_KYY_STICKX, 2 );
-                        if (HID_CTRL->StickX.Radius == 0)
-                            HID_CTRL->StickX.Radius = 80;
-                        HID_CTRL->StickX.Radius = (u64)HID_CTRL->StickX.Radius * 1280 / (128 - HID_CTRL->StickX.DeadZone);    //adjust for DeadZone
-                    //        dbgprintf("HID:StickX:  Offset=%3X Deadzone=%3X Radius=%d\r\n", HID_CTRL->StickX.Offset, HID_CTRL->StickX.DeadZone, HID_CTRL->StickX.Radius);
-
-                        HID_CTRL->StickY.Offset        = ConfigGetValue( Data, INI_KYY_STICKY, 0 );
-                        HID_CTRL->StickY.DeadZone    = ConfigGetValue( Data, INI_KYY_STICKY, 1 );
-                        HID_CTRL->StickY.Radius        = ConfigGetDecValue( Data, INI_KYY_STICKY, 2 );
-                        if (HID_CTRL->StickY.Radius == 0)
-                            HID_CTRL->StickY.Radius = 80;
-                        HID_CTRL->StickY.Radius = (u64)HID_CTRL->StickY.Radius * 1280 / (128 - HID_CTRL->StickY.DeadZone);    //adjust for DeadZone
-                    //        dbgprintf("HID:StickY:  Offset=%3X Deadzone=%3X Radius=%d\r\n", HID_CTRL->StickY.Offset, HID_CTRL->StickY.DeadZone, HID_CTRL->StickY.Radius);
-
-                        HID_CTRL->CStickX.Offset    = ConfigGetValue( Data, INI_KYY_CSTICKX, 0 );
-                        HID_CTRL->CStickX.DeadZone    = ConfigGetValue( Data, INI_KYY_CSTICKX, 1 );
-                        HID_CTRL->CStickX.Radius    = ConfigGetDecValue( Data, INI_KYY_CSTICKX, 2 );
-                        if (HID_CTRL->CStickX.Radius == 0)
-                            HID_CTRL->CStickX.Radius = 80;
-                        HID_CTRL->CStickX.Radius = (u64)HID_CTRL->CStickX.Radius * 1280 / (128 - HID_CTRL->CStickX.DeadZone);    //adjust for DeadZone
-                    //        dbgprintf("HID:CStickX: Offset=%3X Deadzone=%3X Radius=%d\r\n", HID_CTRL->CStickX.Offset, HID_CTRL->CStickX.DeadZone, HID_CTRL->CStickX.Radius);
-
-                        HID_CTRL->CStickY.Offset    = ConfigGetValue( Data, INI_KYY_CSTICKY, 0 );
-                        HID_CTRL->CStickY.DeadZone    = ConfigGetValue( Data, INI_KYY_CSTICKY, 1 );
-                        HID_CTRL->CStickY.Radius    = ConfigGetDecValue( Data, INI_KYY_CSTICKY, 2 );
-                        if (HID_CTRL->CStickY.Radius == 0)
-                            HID_CTRL->CStickY.Radius = 80;
-                        HID_CTRL->CStickY.Radius = (u64)HID_CTRL->CStickY.Radius * 1280 / (128 - HID_CTRL->CStickY.DeadZone);    //adjust for DeadZone
-                    //        dbgprintf("HID:CStickY: Offset=%3X Deadzone=%3X Radius=%d\r\n", HID_CTRL->CStickY.Offset, HID_CTRL->CStickY.DeadZone, HID_CTRL->CStickY.Radius);
-
-                        HID_CTRL->LAnalog    = ConfigGetValue( Data, INI_KYY_LANALOG, 0 );
-                        HID_CTRL->RAnalog    = ConfigGetValue( Data, INI_KYY_RANALOG, 0 );
-
-                        if(ConfigGetValue( Data, INI_KYY_RUMBLE, 0 ))
-                        {
-                            RawRumbleDataLen = ConfigGetValue( Data, INI_KYY_RUMBLE_DATA_LEN, 0 );
-                            if(RawRumbleDataLen > 0)
-                            {
-                                RumbleEnabled = 1;
-                                u32 DataAligned = (RawRumbleDataLen+31) & (~31);
-
-                                if (RawRumbleDataOn == NULL) RawRumbleDataOn = (u8*)iosAlloc(hId, DataAligned);
-                                memset(RawRumbleDataOn, 0, DataAligned);
-                                ConfigGetValue( Data, INI_KYY_RUMBLE_DATA_ON, 3 );
-
-                                if (RawRumbleDataOff == NULL) RawRumbleDataOff = (u8*)iosAlloc(hId, DataAligned);
-                                memset(RawRumbleDataOff, 0, DataAligned);
-                                ConfigGetValue( Data, INI_KYY_RUMBLE_DATA_OFF, 4 );
-
-                                RumbleType = ConfigGetValue( Data, INI_KYY_RUMBLE_TYPE, 0 );
-                                RumbleTransferLen = ConfigGetValue( Data, INI_KYY_RUMBLE_TRANS_LEN, 0 );
-                                RumbleTransfers = ConfigGetValue( Data, INI_KYY_RUMBLE_TRANS, 0 );
-                            }
-                        }
-                        iosFree(hId, Data);
-
-                        dbgprintf("HID:Config file for VID:%04X PID:%04X loaded\r\n", HID_CTRL->VID, HID_CTRL->PID );
-                    }
-
+                    dbgprintf("HID:No config for VID:%04X PID:%04X\r\n", DeviceVID, DevicePID);
+                    continue;
                 }
 
                 if( HID_CTRL->Polltype == 0 )
                     MemPacketSize = 128;
+                else if( HID_CTRL->MultiIn == 4 )    // up to 4 packets merged on 32 byte boundaries
+                    MemPacketSize = (wMaxPacketSize > 128) ? wMaxPacketSize : 128;
                 else
                     MemPacketSize = wMaxPacketSize;
 
-                if (Packet == NULL) Packet = (u8*)iosAlloc(hId, MemPacketSize);
+                // The packet size can change from one device to the next.
+                if (Packet != NULL) iosFree(hId, Packet);
+                Packet = (u8*)iosAlloc(hId, (MemPacketSize + 31) & ~31);
+                if (Packet == NULL)
+                    continue;
                 memset(Packet, 0, MemPacketSize);
 
                 memset(HID_Packet, 0, MemPacketSize);
+                DCFlushRange(HID_Packet, MemPacketSize);    // HidFormatData() invalidates these cache lines
 
                 bool Polltype = HID_CTRL->Polltype;
                 if(HID_CTRL->Polltype)
@@ -718,6 +644,8 @@ static s32 HIDOpen( u32 LoaderRequest )
                         HIDRumble = HIDPS3Rumble;
                 }
 
+                hidControllerVID = DeviceVID;
+                hidControllerPID = DevicePID;
                 HIDControllerConnected = 1;
                 hidControllerConnected = 1;
 //                if (HIDKeyboardConnected)
@@ -1063,8 +991,19 @@ ctrlrumblerepeat:
 
 static void HIDIRQRead()
 {
+    u8 controllerNumber;
+
     switch( HID_CTRL->MultiIn )
     {
+        case 4: // multiple controllers from a single adapter, one packet per controller (e.g. PSX/PS2 splitters).
+                // The first byte is the controller number, starting at 1. MultiInValue is the number of pads (1-4).
+                // Packets are merged into HID_Packet on 32 byte boundaries (same as Nintendont).
+            controllerNumber = Packet[0];
+            if ((controllerNumber < 1) || (controllerNumber > HID_CTRL->MultiInValue) || (controllerNumber > NIN_CFG_MAXPAD))
+                goto dohidirqread;
+            memcpy((u8*)HID_Packet + (32 * (controllerNumber - 1)), Packet, (wMaxPacketSize > 32) ? 32 : wMaxPacketSize);
+            DCFlushRange((u8*)HID_Packet + (32 * (controllerNumber - 1)), 32);
+            goto dohidirqread;
         default:
         case 0:    // MultiIn disabled
         case 3: // multiple controllers from a single adapter all controllers in 1 message
@@ -1099,147 +1038,6 @@ static void HIDPS3Rumble( u32 rumblePower )
     {
         HIDPS3SetRumble( 0, 0, 0, 0 );
     }
-}
-
-static u32 ConfigGetValue( char *Data, const char *EntryName, u32 Entry )
-{
-    char *str = strstr( Data, EntryName );
-    if( str == (char*)NULL )
-    {
-        dbgprintf("Entry:\"%s\" not found!\r\n", EntryName );
-        return 0;
-    }
-
-    str += strlen(EntryName) + 1; // Skip '='
-
-    char *strEnd = strchr( str, 0x0A );
-    u32 ret = 0;
-    u32 i;
-
-    switch (Entry)
-    {
-        case 0:
-            ret = strtoul(str, NULL, 16);
-            break;
-
-        case 1:
-            str = strstr( str, "," );
-            if( str == (char*)NULL || str > strEnd )
-            {
-                dbgprintf("No \",\" found in entry.\r\n");
-                break;
-            }
-
-            str++; //Skip ,
-
-            ret = strtoul(str, NULL, 16);
-            break;
-
-        case 2:
-            str = strstr( str, "," );
-            if( str == (char*)NULL || str > strEnd )
-            {
-                dbgprintf("No \",\" found in entry.\r\n");
-                break;
-            }
-
-            str++; //Skip the first ,
-
-            str = strstr( str, "," );
-            if( str == (char*)NULL || str > strEnd )
-            {
-                dbgprintf("No \",\" found in entry.\r\n");
-                break;
-            }
-
-            str++; //Skip the second ,
-
-            ret = strtoul(str, NULL, 16);
-            break;
-
-        case 3:
-            for(i = 0; i < RawRumbleDataLen; ++i)
-            {
-                RawRumbleDataOn[i] = strtoul(str, NULL, 16);
-                str = strstr( str, "," )+1;
-            }
-            break;
-
-        case 4:
-            for(i = 0; i < RawRumbleDataLen; ++i)
-            {
-                RawRumbleDataOff[i] = strtoul(str, NULL, 16);
-                str = strstr( str, "," )+1;
-            }
-            break;
-
-        default:
-            break;
-    }
-
-    return ret;
-}
-
-static u32 ConfigGetDecValue( char *Data, const char *EntryName, u32 Entry )
-{
-    char *str = strstr( Data, EntryName );
-    if( str == (char*)NULL )
-    {
-        dbgprintf("Entry:\"%s\" not found!\r\n", EntryName );
-        return 0;
-    }
-
-    str += strlen(EntryName) + 1; // Skip '='
-
-    char *strEnd = strchr( str, 0x0A );
-    u32 ret = 0;
-
-    switch (Entry)
-    {
-        case 0:
-            ret = strtoul(str, NULL, 10);
-            break;
-
-        case 1:
-            str = strstr( str, "," );
-            if( str == (char*)NULL || str > strEnd )
-            {
-                dbgprintf("No \",\" found in entry.\r\n");
-                break;
-            }
-
-            str++; //Skip ,
-
-            ret = strtoul(str, NULL, 10);
-            break;
-
-        case 2:
-            str = strstr( str, "," );
-            if( str == (char*)NULL  || str > strEnd )
-            {
-                dbgprintf("No \",\" found in entry.\r\n");
-                break;
-            }
-
-            str++; //Skip the first ,
-
-            str = strstr( str, "," );
-            if( str == (char*)NULL  || str > strEnd )
-            {
-                dbgprintf("No \",\" found in entry.\r\n");
-                break;
-            }
-
-            str++; //Skip the second ,
-
-            ret = strtoul(str, NULL, 10);
-            break;
-
-        default:
-            break;
-    }
-
-    return ret;
 }
 
 //static void KeyboardRead()

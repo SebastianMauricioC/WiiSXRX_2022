@@ -109,19 +109,16 @@ static int _GetKeys(int Control, BUTTONS * Keys, controller_config_t* config)
     PAD_Stick_X = 0;
     PAD_SubStick_Y = 0;
     PAD_SubStick_X = 0;
-    int i;
 
+    // Multi-port adapters (e.g. Wii U GameCube adapter) fill one PADStatus
+    // per port; single controllers use Pad[0].
     PADStatus *Pad = (PADStatus*)(HID_MEM2_PAD_BUFF); //PadBuff
     HidFormatData();
-    //for(i = 0; i < PAD_CHANMAX; ++i) TODO
-    for(i = 0; i < 1; ++i)
-    {
-        PAD_Pressed |= Pad[i].button;
-        PAD_Stick_Y |= Pad[i].stickY;
-        PAD_Stick_X |= Pad[i].stickX;
-        PAD_SubStick_Y |= Pad[i].substickY;
-        PAD_SubStick_X |= Pad[i].substickX;
-    }
+    PAD_Pressed = Pad[Control].button;
+    PAD_Stick_Y = Pad[Control].stickY;
+    PAD_Stick_X = Pad[Control].stickX;
+    PAD_SubStick_Y = Pad[Control].substickY;
+    PAD_SubStick_X = Pad[Control].substickX;
 
     unsigned int b = PAD_Pressed;
     inline int isHeld(button_tp button){
@@ -174,16 +171,14 @@ static int _GetKeys(int Control, BUTTONS * Keys, controller_config_t* config)
     return 0;
 }
 
-static u32* MotorCommand = (u32*)(HID_MEM2_MOTOR_CMD);
-
 static void pause(int Control){
-    *MotorCommand = PAD_MOTOR_STOP;
+    HIDSetRumble(Control, 0);
 }
 
 static void resume(int Control){ }
 
 static void rumble(int Control, int rumble){
-    *MotorCommand = (rumble && rumbleEnabled) ? rumble : PAD_MOTOR_STOP;
+    HIDSetRumble(Control, (rumble && rumbleEnabled) ? 1 : 0);
 }
 
 static void configure(int Control, controller_config_t* config){
@@ -246,8 +241,13 @@ static void refreshAvailable(void){
         hidPadNeedScan = 0;
     }
 
-    controller_HidGC.available[0] = hidControllerConnected;
-    controller_HidGC.available[1] = 0;
-    controller_HidGC.available[2] = 0;
-    controller_HidGC.available[3] = 0;
+    // One entry per pad the device provides: 1 for a normal controller,
+    // up to 4 for adapters (only the ports with a controller plugged in).
+    u32 count = HIDGetPadCount();
+    if (count > 1)
+        HidFormatData();    // refreshes which adapter ports have a controller
+    u32 used = HIDGetPadsUsed();
+    int i;
+    for (i = 0; i < 4; i++)
+        controller_HidGC.available[i] = (i < (int)count && (used & (1 << i))) ? 1 : 0;
 }

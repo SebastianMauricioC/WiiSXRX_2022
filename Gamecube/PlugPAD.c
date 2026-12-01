@@ -297,8 +297,19 @@ long PAD__close(void) {
 	return PSE_PAD_ERR_SUCCESS;
 }
 /*
+#ifdef HW_RVL
+extern s32 loadingControllerIni;
+extern void HIDUpdateControllerIni(void);
+#endif
+
 long PAD__readPort1(PadDataS* pad) {
 	//TODO: Multitap support; Light Gun support
+
+#ifdef HW_RVL
+	// A USB controller plugged in during a game asks for its ini file even
+	// when no port uses it yet; answer here so it is ready right away.
+	if (loadingControllerIni) HIDUpdateControllerIni();
+#endif
 
 	if( virtualControllers[0].inUse && DO_CONTROL(0, GetKeys, (BUTTONS*)&PAD_1) ) {
 		stop = 1;
